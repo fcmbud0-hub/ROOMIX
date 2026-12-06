@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">ROOMIX</string>
+    <string name="app_tagline">3D Room Designer</string>
+    <string name="action_skip">Skip</string>
+    <string name="action_next">Next</string>
+    <string name="action_get_started">Start Designing</string>
+    <string name="action_save">Save</string>
+    <string name="action_export">Export</string>
+    <string name="action_share">Share Design</string>
+    <string name="action_save_png">Save PNG</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_duplicate">Duplicate</string>
+    <string name="action_open">Open in 3D</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_projects">Projects</string>
+    <string name="nav_editor">3D Studio</string>
+    <string name="nav_settings">Settings</string>
+</resources>

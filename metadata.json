@@ -1,0 +1,6 @@
+{
+  "name": "ROOMIX",
+  "description": "ROOMIX — 3D Room Designer: Modern interactive 3D interior room designer with real-time furniture, materials, lighting, and PNG export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

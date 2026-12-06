@@ -1,0 +1,1239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>ROOMIX 3D Engine</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #09090D;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="glcanvas"></canvas>
+<script>
+(function() {
+  "use strict";
+
+  const canvas = document.getElementById("glcanvas");
+  const gl = canvas.getContext("webgl", {
+    antialias: true,
+    alpha: false,
+    preserveDrawingBuffer: true,
+    powerPreference: "high-performance"
+  }) || canvas.getContext("experimental-webgl", {
+    antialias: true,
+    alpha: false,
+    preserveDrawingBuffer: true
+  });
+
+  if (!gl) {
+    if (window.RoomixBridge && window.RoomixBridge.onEngineError) {
+      window.RoomixBridge.onEngineError("WebGL is not supported on this device.");
+    }
+    return;
+  }
+
+  // ---- Shaders ----
+  const VS_SOURCE = `
+    attribute vec3 aPos;
+    attribute vec3 aNorm;
+    attribute vec2 aUv;
+
+    uniform mat4 uMVP;
+    uniform mat4 uModel;
+    uniform mat3 uNormalMat;
+
+    varying vec3 vWorldPos;
+    varying vec3 vNorm;
+    varying vec2 vUv;
+
+    void main() {
+      vec4 wp = uModel * vec4(aPos, 1.0);
+      vWorldPos = wp.xyz;
+      vNorm = normalize(uNormalMat * aNorm);
+      vUv = aUv;
+      gl_Position = uMVP * vec4(aPos, 1.0);
+    }
+  `;
+
+  const FS_SOURCE = `
+    precision mediump float;
+
+    varying vec3 vWorldPos;
+    varying vec3 vNorm;
+    varying vec2 vUv;
+
+    uniform vec3 uBaseColor;
+    uniform float uEmissive;
+    uniform float uAlpha;
+    uniform float uUseTexture;
+    uniform sampler2D uTex;
+    uniform vec2 uTexScale;
+
+    uniform vec3 uCamPos;
+    uniform vec3 uAmbientColor;
+    uniform float uAmbientIntensity;
+    uniform vec3 uSunDir;
+    uniform vec3 uSunColor;
+    uniform vec3 uLampPos;
+    uniform vec3 uLampColor;
+    uniform float uLampIntensity;
+    uniform float uSelected;
+    uniform float uTime;
+
+    void main() {
+      vec3 N = normalize(vNorm);
+      vec3 V = normalize(uCamPos - vWorldPos);
+
+      vec3 albedo = uBaseColor;
+      if (uUseTexture > 0.5) {
+        vec4 texCol = texture2D(uTex, vUv * uTexScale);
+        albedo = texCol.rgb;
+      }
+
+      // Hemisphere ambient (warm sky / cool bounce)
+      float hemi = N.y * 0.5 + 0.5;
+      vec3 ambient = albedo * uAmbientColor * uAmbientIntensity * (0.62 + 0.38 * hemi);
+
+      // Key directional light
+      vec3 Lsun = normalize(uSunDir);
+      float diffSun = max(dot(N, Lsun), 0.0);
+      vec3 Hsun = normalize(Lsun + V);
+      float specSun = pow(max(dot(N, Hsun), 0.0), 28.0) * 0.22;
+
+      // Room lamp point light
+      vec3 lampVec = uLampPos - vWorldPos;
+      float dist = length(lampVec);
+      vec3 Llamp = lampVec / max(dist, 0.001);
+      float atten = 1.0 / (1.0 + 0.14 * dist + 0.055 * dist * dist);
+      float diffLamp = max(dot(N, Llamp), 0.0);
+      vec3 Hlamp = normalize(Llamp + V);
+      float specLamp = pow(max(dot(N, Hlamp), 0.0), 24.0) * 0.35;
+
+      vec3 lighting = ambient
+        + (albedo * uSunColor * diffSun + uSunColor * specSun)
+        + (albedo * uLampColor * diffLamp + uLampColor * specLamp) * uLampIntensity * atten;
+
+      vec3 finalCol = lighting + albedo * uEmissive;
+
+      // Subtle rim highlight when selected
+      if (uSelected > 0.5) {
+        float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.5);
+        float pulse = 0.65 + 0.35 * sin(uTime * 4.5);
+        finalCol += vec3(0.66, 0.55, 1.0) * (0.22 + 0.55 * fresnel) * pulse;
+      }
+
+      gl_FragColor = vec4(clamp(finalCol, 0.0, 1.0), uAlpha);
+    }
+  `;
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(sh));
+    }
+    return sh;
+  }
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, VS_SOURCE));
+  gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FS_SOURCE));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  const loc = {
+    aPos: gl.getAttribLocation(prog, "aPos"),
+    aNorm: gl.getAttribLocation(prog, "aNorm"),
+    aUv: gl.getAttribLocation(prog, "aUv"),
+    uMVP: gl.getUniformLocation(prog, "uMVP"),
+    uModel: gl.getUniformLocation(prog, "uModel"),
+    uNormalMat: gl.getUniformLocation(prog, "uNormalMat"),
+    uBaseColor: gl.getUniformLocation(prog, "uBaseColor"),
+    uEmissive: gl.getUniformLocation(prog, "uEmissive"),
+    uAlpha: gl.getUniformLocation(prog, "uAlpha"),
+    uUseTexture: gl.getUniformLocation(prog, "uUseTexture"),
+    uTex: gl.getUniformLocation(prog, "uTex"),
+    uTexScale: gl.getUniformLocation(prog, "uTexScale"),
+    uCamPos: gl.getUniformLocation(prog, "uCamPos"),
+    uAmbientColor: gl.getUniformLocation(prog, "uAmbientColor"),
+    uAmbientIntensity: gl.getUniformLocation(prog, "uAmbientIntensity"),
+    uSunDir: gl.getUniformLocation(prog, "uSunDir"),
+    uSunColor: gl.getUniformLocation(prog, "uSunColor"),
+    uLampPos: gl.getUniformLocation(prog, "uLampPos"),
+    uLampColor: gl.getUniformLocation(prog, "uLampColor"),
+    uLampIntensity: gl.getUniformLocation(prog, "uLampIntensity"),
+    uSelected: gl.getUniformLocation(prog, "uSelected"),
+    uTime: gl.getUniformLocation(prog, "uTime")
+  };
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+  // ---- Minimal Fast Mat4 / Vec3 ----
+  const M4 = {
+    identity() {
+      return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+    },
+    multiply(a, b) {
+      const out = new Float32Array(16);
+      for (let c = 0; c < 4; c++) {
+        for (let r = 0; r < 4; r++) {
+          out[c*4 + r] =
+            a[0*4 + r]*b[c*4 + 0] +
+            a[1*4 + r]*b[c*4 + 1] +
+            a[2*4 + r]*b[c*4 + 2] +
+            a[3*4 + r]*b[c*4 + 3];
+        }
+      }
+      return out;
+    },
+    perspective(fovRad, aspect, near, far) {
+      const f = 1.0 / Math.tan(fovRad / 2);
+      const nf = 1 / (near - far);
+      return new Float32Array([
+        f / aspect, 0, 0, 0,
+        0, f, 0, 0,
+        0, 0, (far + near) * nf, -1,
+        0, 0, (2 * far * near) * nf, 0
+      ]);
+    },
+    lookAt(eye, target, up) {
+      let zx = eye[0]-target[0], zy = eye[1]-target[1], zz = eye[2]-target[2];
+      let len = Math.hypot(zx, zy, zz) || 1;
+      zx/=len; zy/=len; zz/=len;
+      let xx = up[1]*zz - up[2]*zy;
+      let xy = up[2]*zx - up[0]*zz;
+      let xz = up[0]*zy - up[1]*zx;
+      len = Math.hypot(xx, xy, xz) || 1;
+      xx/=len; xy/=len; xz/=len;
+      const yx = zy*xz - zz*xy;
+      const yy = zz*xx - zx*xz;
+      const yz = zx*xy - zy*xx;
+      return new Float32Array([
+        xx, yx, zx, 0,
+        xy, yy, zy, 0,
+        xz, yz, zz, 0,
+        -(xx*eye[0]+xy*eye[1]+xz*eye[2]),
+        -(yx*eye[0]+yy*eye[1]+yz*eye[2]),
+        -(zx*eye[0]+zy*eye[1]+zz*eye[2]),
+        1
+      ]);
+    },
+    trs(tx, ty, tz, rx, ry, rz, sx, sy, sz) {
+      const cy = Math.cos(ry), syy = Math.sin(ry);
+      const cx = Math.cos(rx), sxx = Math.sin(rx);
+      const cz = Math.cos(rz), szz = Math.sin(rz);
+      // Y * X * Z
+      const m00 = (cy * cz + syy * sxx * szz) * sx;
+      const m01 = (cx * szz) * sx;
+      const m02 = (-syy * cz + cy * sxx * szz) * sx;
+      const m10 = (-cy * szz + syy * sxx * cz) * sy;
+      const m11 = (cx * cz) * sy;
+      const m12 = (syy * szz + cy * sxx * cz) * sy;
+      const m20 = (syy * cx) * sz;
+      const m21 = (-sxx) * sz;
+      const m22 = (cy * cx) * sz;
+      return new Float32Array([
+        m00, m01, m02, 0,
+        m10, m11, m12, 0,
+        m20, m21, m22, 0,
+        tx,  ty,  tz,  1
+      ]);
+    },
+    normalMat3(m) {
+      // Inverse transpose of upper 3x3
+      const a00=m[0], a01=m[1], a02=m[2];
+      const a10=m[4], a11=m[5], a12=m[6];
+      const a20=m[8], a21=m[9], a22=m[10];
+      const b01 = a22*a11 - a12*a21;
+      const b11 = -a22*a10 + a12*a20;
+      const b21 = a21*a10 - a11*a20;
+      const det = a00*b01 + a01*b11 + a02*b21;
+      if (!det) return new Float32Array([1,0,0, 0,1,0, 0,0,1]);
+      const id = 1.0 / det;
+      return new Float32Array([
+        b01*id, b11*id, b21*id,
+        (-a22*a01+a02*a21)*id, (a22*a00-a02*a20)*id, (-a21*a00+a01*a20)*id,
+        (a12*a01-a02*a11)*id, (-a12*a00+a02*a10)*id, (a11*a00-a01*a10)*id
+      ]);
+    },
+    invert(m) {
+      const inv = new Float32Array(16);
+      inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+      inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+      inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+      inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+      inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+      inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+      inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+      inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+      inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+      inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+      inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+      inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+      inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+      inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+      inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+      inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+      let det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+      if (!det) return null;
+      det = 1.0 / det;
+      for (let i = 0; i < 16; i++) inv[i] *= det;
+      return inv;
+    }
+  };
+
+  function hexToRgb(hex, fallback) {
+    if (!hex || typeof hex !== "string") return fallback || [0.5, 0.5, 0.6];
+    let h = hex.replace("#", "").trim();
+    if (h.length === 3) h = h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
+    if (h.length !== 6) return fallback || [0.5, 0.5, 0.6];
+    const n = parseInt(h, 16);
+    if (isNaN(n)) return fallback || [0.5, 0.5, 0.6];
+    return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+  }
+
+  function shadeColor(rgb, factor) {
+    return [
+      Math.min(1, Math.max(0, rgb[0] * factor)),
+      Math.min(1, Math.max(0, rgb[1] * factor)),
+      Math.min(1, Math.max(0, rgb[2] * factor))
+    ];
+  }
+
+  // ---- Geometry Builders (Unit Box, Cylinder, Ring) ----
+  function createMesh(positions, normals, uvs, indices) {
+    const posBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(positions), gl.STATIC_DRAW);
+
+    const normBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(normals), gl.STATIC_DRAW);
+
+    const uvBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(uvs), gl.STATIC_DRAW);
+
+    const idxBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+
+    return { posBuf, normBuf, uvBuf, idxBuf, count: indices.length };
+  }
+
+  const boxMesh = (function() {
+    const p = [
+      // Front (+Z)
+      -0.5,-0.5, 0.5,  0.5,-0.5, 0.5,  0.5, 0.5, 0.5, -0.5, 0.5, 0.5,
+      // Back (-Z)
+       0.5,-0.5,-0.5, -0.5,-0.5,-0.5, -0.5, 0.5,-0.5,  0.5, 0.5,-0.5,
+      // Top (+Y)
+      -0.5, 0.5, 0.5,  0.5, 0.5, 0.5,  0.5, 0.5,-0.5, -0.5, 0.5,-0.5,
+      // Bottom (-Y)
+      -0.5,-0.5,-0.5,  0.5,-0.5,-0.5,  0.5,-0.5, 0.5, -0.5,-0.5, 0.5,
+      // Right (+X)
+       0.5,-0.5, 0.5,  0.5,-0.5,-0.5,  0.5, 0.5,-0.5,  0.5, 0.5, 0.5,
+      // Left (-X)
+      -0.5,-0.5,-0.5, -0.5,-0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5,-0.5
+    ];
+    const n = [
+      0,0,1, 0,0,1, 0,0,1, 0,0,1,
+      0,0,-1, 0,0,-1, 0,0,-1, 0,0,-1,
+      0,1,0, 0,1,0, 0,1,0, 0,1,0,
+      0,-1,0, 0,-1,0, 0,-1,0, 0,-1,0,
+      1,0,0, 1,0,0, 1,0,0, 1,0,0,
+      -1,0,0, -1,0,0, -1,0,0, -1,0,0
+    ];
+    const u = [];
+    for (let i = 0; i < 6; i++) u.push(0,0, 1,0, 1,1, 0,1);
+    const idx = [];
+    for (let i = 0; i < 6; i++) {
+      const o = i * 4;
+      idx.push(o, o+1, o+2, o, o+2, o+3);
+    }
+    return createMesh(p, n, u, idx);
+  })();
+
+  function buildCylinderMesh(segs, topRatio) {
+    const p = [], n = [], u = [], idx = [];
+    const rBot = 0.5, rTop = 0.5 * topRatio;
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      p.push(ca * rBot, -0.5, sa * rBot);
+      n.push(ca, 0.15, sa);
+      u.push(i / segs, 0);
+      p.push(ca * rTop, 0.5, sa * rTop);
+      n.push(ca, 0.15, sa);
+      u.push(i / segs, 1);
+    }
+    for (let i = 0; i < segs; i++) {
+      const b = i * 2;
+      idx.push(b, b+1, b+3, b, b+3, b+2);
+    }
+    // Top cap
+    const topCenter = p.length / 3;
+    p.push(0, 0.5, 0); n.push(0, 1, 0); u.push(0.5, 0.5);
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      p.push(Math.cos(a)*rTop, 0.5, Math.sin(a)*rTop);
+      n.push(0, 1, 0);
+      u.push(0.5 + 0.5*Math.cos(a), 0.5 + 0.5*Math.sin(a));
+    }
+    for (let i = 0; i < segs; i++) {
+      idx.push(topCenter, topCenter + 1 + i, topCenter + 2 + i);
+    }
+    return createMesh(p, n, u, idx);
+  }
+
+  const cylMesh = buildCylinderMesh(14, 1.0);
+  const coneMesh = buildCylinderMesh(14, 0.55);
+
+  const ringMesh = (function() {
+    const segs = 36, rIn = 0.44, rOut = 0.5;
+    const p = [], n = [], u = [], idx = [];
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      p.push(ca*rIn, 0, sa*rIn); n.push(0,1,0); u.push(0,0);
+      p.push(ca*rOut, 0, sa*rOut); n.push(0,1,0); u.push(1,1);
+    }
+    for (let i = 0; i < segs; i++) {
+      const b = i*2;
+      idx.push(b, b+2, b+3, b, b+3, b+1);
+    }
+    return createMesh(p, n, u, idx);
+  })();
+
+  // ---- Procedural Floor Textures ----
+  let floorTexture = gl.createTexture();
+  let lastTexKey = "";
+
+  function updateFloorTexture(materialId, baseHex, showGrid) {
+    const key = materialId + "|" + baseHex + "|" + showGrid;
+    if (key === lastTexKey) return;
+    lastTexKey = key;
+
+    const c = document.createElement("canvas");
+    c.width = 256;
+    c.height = 256;
+    const ctx = c.getContext("2d");
+    const rgb = hexToRgb(baseHex, [0.55, 0.42, 0.30]);
+    const r = Math.round(rgb[0]*255), g = Math.round(rgb[1]*255), b = Math.round(rgb[2]*255);
+
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillRect(0, 0, 256, 256);
+
+    if (materialId.startsWith("wood")) {
+      // Wood planks
+      const planks = 4;
+      const ph = 256 / planks;
+      for (let i = 0; i < planks; i++) {
+        const y = i * ph;
+        const delta = (i % 2 === 0 ? 10 : -12);
+        ctx.fillStyle = `rgb(${Math.min(255,Math.max(0,r+delta))},${Math.min(255,Math.max(0,g+delta))},${Math.min(255,Math.max(0,b+delta))})`;
+        ctx.fillRect(0, y, 256, ph - 2);
+        ctx.fillStyle = "rgba(0,0,0,0.22)";
+        ctx.fillRect(0, y + ph - 2, 256, 2);
+        // Subtle grain lines
+        ctx.strokeStyle = "rgba(255,255,255,0.06)";
+        ctx.lineWidth = 1;
+        for (let s = 0; s < 5; s++) {
+          ctx.beginPath();
+          const gy = y + 8 + s * (ph / 6);
+          ctx.moveTo(0, gy);
+          ctx.bezierCurveTo(85, gy + (s%2?3:-3), 170, gy - (s%2?2:-2), 256, gy);
+          ctx.stroke();
+        }
+        // Vertical joint
+        const jx = ((i * 97 + 44) % 210) + 20;
+        ctx.fillStyle = "rgba(0,0,0,0.2)";
+        ctx.fillRect(jx, y, 2, ph);
+      }
+    } else if (materialId.startsWith("marble")) {
+      // Subtle diagonal veins
+      for (let v = 0; v < 7; v++) {
+        ctx.strokeStyle = v % 2 === 0 ? "rgba(255,255,255,0.16)" : "rgba(140,130,185,0.18)";
+        ctx.lineWidth = 1.5 + (v % 3);
+        ctx.beginPath();
+        ctx.moveTo((v * 43) % 256, 0);
+        ctx.bezierCurveTo(60 + v*22, 85, 180 - v*14, 175, ((v * 79) + 120) % 256, 256);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = "rgba(0,0,0,0.10)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(1, 1, 254, 254);
+    } else if (materialId.startsWith("concrete")) {
+      // Architectural speckled concrete
+      for (let i = 0; i < 420; i++) {
+        const px = (i * 73) % 256;
+        const py = (i * 137) % 256;
+        ctx.fillStyle = i % 2 === 0 ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.07)";
+        ctx.fillRect(px, py, 2, 2);
+      }
+      ctx.strokeStyle = "rgba(0,0,0,0.14)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(0, 0, 256, 256);
+    } else {
+      // Ceramic grid tiles
+      const tiles = 2;
+      const ts = 256 / tiles;
+      for (let tx = 0; tx < tiles; tx++) {
+        for (let ty = 0; ty < tiles; ty++) {
+          const shift = ((tx + ty) % 2 === 0) ? 7 : -7;
+          ctx.fillStyle = `rgb(${Math.min(255,Math.max(0,r+shift))},${Math.min(255,Math.max(0,g+shift))},${Math.min(255,Math.max(0,b+shift))})`;
+          ctx.fillRect(tx * ts + 2, ty * ts + 2, ts - 4, ts - 4);
+        }
+      }
+      ctx.strokeStyle = "rgba(15,15,24,0.35)";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(128, 0); ctx.lineTo(128, 256);
+      ctx.moveTo(0, 128); ctx.lineTo(256, 128);
+      ctx.stroke();
+      ctx.strokeRect(0, 0, 256, 256);
+    }
+
+    if (showGrid) {
+      ctx.strokeStyle = "rgba(168,139,255,0.22)";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(0, 0, 256, 256);
+    }
+
+    gl.bindTexture(gl.TEXTURE_2D, floorTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.generateMipmap(gl.TEXTURE_2D);
+  }
+
+  // ---- Scene & App State ----
+  let scene = {
+    widthMeters: 5.0,
+    depthMeters: 4.5,
+    heightMeters: 2.8,
+    wallColorHex: "#272736",
+    floorMaterialId: "wood_oak",
+    floorColorHex: "#9B714D",
+    ceilingColorHex: "#1B1B26",
+    showCeiling: false,
+    lighting: {
+      isDayMode: false,
+      ambientIntensity: 0.58,
+      ambientColorHex: "#DFD8FF",
+      lampEnabled: true,
+      lampIntensity: 0.90,
+      lampColorHex: "#FFE2BA",
+      softShadows: true
+    },
+    furniture: []
+  };
+
+  let options = {
+    showGrid: true,
+    snapToGrid: false,
+    pixelRatioCap: 1.5
+  };
+
+  let selectedId = "";
+  let cam = {
+    yaw: 42 * Math.PI / 180,
+    pitch: 34 * Math.PI / 180,
+    distance: 7.8,
+    targetX: 0,
+    targetY: 0.75,
+    targetZ: 0
+  };
+
+  let projMat = M4.identity();
+  let viewMat = M4.identity();
+  let camPos = [5, 5, 5];
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, options.pixelRatioCap);
+    const w = Math.max(1, Math.floor(window.innerWidth * dpr));
+    const h = Math.max(1, Math.floor(window.innerHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      gl.viewport(0, 0, w, h);
+    }
+  }
+
+  // ---- Drawing Helpers ----
+  let activeMesh = null;
+  function bindMesh(mesh) {
+    if (activeMesh === mesh) return;
+    activeMesh = mesh;
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.posBuf);
+    gl.enableVertexAttribArray(loc.aPos);
+    gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.normBuf);
+    gl.enableVertexAttribArray(loc.aNorm);
+    gl.vertexAttribPointer(loc.aNorm, 3, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, mesh.uvBuf);
+    gl.enableVertexAttribArray(loc.aUv);
+    gl.vertexAttribPointer(loc.aUv, 2, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.idxBuf);
+  }
+
+  function drawPart(mesh, tx, ty, tz, rx, ry, rz, sx, sy, sz, color, emissive, alpha, useTex, texScaleX, texScaleY, isSelected) {
+    bindMesh(mesh);
+    const model = M4.trs(tx, ty, tz, rx, ry, rz, sx, sy, sz);
+    const vp = M4.multiply(projMat, viewMat);
+    const mvp = M4.multiply(vp, model);
+    gl.uniformMatrix4fv(loc.uModel, false, model);
+    gl.uniformMatrix4fv(loc.uMVP, false, mvp);
+    gl.uniformMatrix3fv(loc.uNormalMat, false, M4.normalMat3(model));
+    gl.uniform3fv(loc.uBaseColor, color);
+    gl.uniform1f(loc.uEmissive, emissive || 0.0);
+    gl.uniform1f(loc.uAlpha, alpha !== undefined ? alpha : 1.0);
+    gl.uniform1f(loc.uUseTexture, useTex ? 1.0 : 0.0);
+    if (useTex) {
+      gl.uniform2f(loc.uTexScale, texScaleX || 1, texScaleY || 1);
+    }
+    gl.uniform1f(loc.uSelected, isSelected ? 1.0 : 0.0);
+    gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_SHORT, 0);
+  }
+
+  // Helper to draw a part inside an item's local transform (x, z, rotY, scale)
+  function drawItemPart(item, lx, ly, lz, sx, sy, sz, color, mesh, emissive, alpha, lrx, lry, lrz) {
+    const s = item.scale || 1.0;
+    const rad = (item.rotationY || 0) * Math.PI / 180;
+    const cr = Math.cos(rad), sr = Math.sin(rad);
+    const wx = item.x + (lx * cr + lz * sr) * s;
+    const wz = item.z + (-lx * sr + lz * cr) * s;
+    const wy = ly * s;
+    drawPart(
+      mesh || boxMesh,
+      wx, wy, wz,
+      lrx || 0, rad + (lry || 0), lrz || 0,
+      sx * s, sy * s, sz * s,
+      color, emissive || 0.0, alpha !== undefined ? alpha : 1.0,
+      false, 1, 1, item.id === selectedId
+    );
+  }
+
+  function getItemBounds(type) {
+    switch (type) {
+      case "BED": return { w: 1.8, h: 0.85, d: 2.1 };
+      case "SOFA": return { w: 2.1, h: 0.82, d: 0.92 };
+      case "DESK": return { w: 1.45, h: 0.76, d: 0.72 };
+      case "CHAIR": return { w: 0.58, h: 0.85, d: 0.58 };
+      case "WARDROBE": return { w: 1.5, h: 2.15, d: 0.62 };
+      case "TV": return { w: 1.55, h: 1.15, d: 0.42 };
+      case "BOOKSHELF": return { w: 1.15, h: 1.85, d: 0.36 };
+      case "LAMP": return { w: 0.44, h: 1.68, d: 0.44 };
+      case "CARPET": return { w: 2.3, h: 0.08, d: 1.6 };
+      case "PLANTS": return { w: 0.48, h: 1.15, d: 0.48 };
+      case "WINDOW": return { w: 1.55, h: 1.7, d: 0.2 };
+      case "DOOR": return { w: 0.95, h: 2.1, d: 0.2 };
+      default: return { w: 0.8, h: 0.8, d: 0.8 };
+    }
+  }
+
+  function renderFurnitureItem(item) {
+    const c = hexToRgb(item.colorHex, [0.5, 0.45, 0.7]);
+    const dark = shadeColor(c, 0.68);
+    const light = shadeColor(c, 1.25);
+    const wood = [0.48, 0.34, 0.24];
+    const metal = [0.76, 0.78, 0.84];
+    const white = [0.92, 0.93, 0.96];
+    const lampOn = scene.lighting && scene.lighting.lampEnabled;
+    const lampCol = hexToRgb(scene.lighting ? scene.lighting.lampColorHex : "#FFE2BA", [1, 0.88, 0.7]);
+
+    switch (item.type) {
+      case "BED":
+        // Frame base
+        drawItemPart(item, 0, 0.14, 0, 1.80, 0.22, 2.08, dark);
+        // Legs
+        drawItemPart(item, -0.82, 0.03, -0.96, 0.08, 0.06, 0.08, wood);
+        drawItemPart(item,  0.82, 0.03, -0.96, 0.08, 0.06, 0.08, wood);
+        drawItemPart(item, -0.82, 0.03,  0.96, 0.08, 0.06, 0.08, wood);
+        drawItemPart(item,  0.82, 0.03,  0.96, 0.08, 0.06, 0.08, wood);
+        // Headboard
+        drawItemPart(item, 0, 0.52, -0.98, 1.82, 0.72, 0.10, dark);
+        // Mattress
+        drawItemPart(item, 0, 0.34, 0.04, 1.68, 0.18, 1.92, white);
+        // Duvet blanket
+        drawItemPart(item, 0, 0.37, 0.34, 1.70, 0.20, 1.28, c);
+        // Pillows
+        drawItemPart(item, -0.42, 0.48, -0.68, 0.62, 0.12, 0.38, light);
+        drawItemPart(item,  0.42, 0.48, -0.68, 0.62, 0.12, 0.38, light);
+        break;
+
+      case "SOFA":
+        // Base & legs
+        drawItemPart(item, -0.94, 0.06, -0.34, 0.07, 0.12, 0.07, wood);
+        drawItemPart(item,  0.94, 0.06, -0.34, 0.07, 0.12, 0.07, wood);
+        drawItemPart(item, -0.94, 0.06,  0.34, 0.07, 0.12, 0.07, wood);
+        drawItemPart(item,  0.94, 0.06,  0.34, 0.07, 0.12, 0.07, wood);
+        drawItemPart(item, 0, 0.18, 0, 2.04, 0.14, 0.86, dark);
+        // Seat cushions
+        drawItemPart(item, -0.46, 0.32, 0.05, 0.88, 0.16, 0.74, c);
+        drawItemPart(item,  0.46, 0.32, 0.05, 0.88, 0.16, 0.74, c);
+        // Backrest
+        drawItemPart(item, 0, 0.56, -0.34, 2.04, 0.52, 0.20, dark);
+        // Armrests
+        drawItemPart(item, -0.95, 0.42, 0.02, 0.16, 0.42, 0.86, dark);
+        drawItemPart(item,  0.95, 0.42, 0.02, 0.16, 0.42, 0.86, dark);
+        // Accent cushions
+        drawItemPart(item, -0.68, 0.50, -0.14, 0.32, 0.28, 0.14, light);
+        drawItemPart(item,  0.68, 0.50, -0.14, 0.32, 0.28, 0.14, light);
+        break;
+
+      case "DESK":
+        // Tabletop
+        drawItemPart(item, 0, 0.72, 0, 1.45, 0.06, 0.72, c);
+        // Apron / drawer
+        drawItemPart(item, 0.42, 0.62, 0, 0.48, 0.14, 0.62, dark);
+        // 4 Legs
+        drawItemPart(item, -0.66, 0.35, -0.30, 0.06, 0.70, 0.06, metal);
+        drawItemPart(item,  0.66, 0.35, -0.30, 0.06, 0.70, 0.06, metal);
+        drawItemPart(item, -0.66, 0.35,  0.30, 0.06, 0.70, 0.06, metal);
+        drawItemPart(item,  0.66, 0.35,  0.30, 0.06, 0.70, 0.06, metal);
+        // Minimalist desk monitor
+        drawItemPart(item, 0, 0.84, -0.18, 0.14, 0.18, 0.06, metal);
+        drawItemPart(item, 0, 1.04, -0.18, 0.64, 0.38, 0.04, [0.1,0.11,0.16]);
+        drawItemPart(item, 0, 1.04, -0.155, 0.58, 0.32, 0.01, [0.48,0.42,0.82], boxMesh, 0.45);
+        break;
+
+      case "CHAIR":
+        drawItemPart(item, -0.22, 0.21, -0.22, 0.05, 0.42, 0.05, dark);
+        drawItemPart(item,  0.22, 0.21, -0.22, 0.05, 0.42, 0.05, dark);
+        drawItemPart(item, -0.22, 0.21,  0.22, 0.05, 0.42, 0.05, dark);
+        drawItemPart(item,  0.22, 0.21,  0.22, 0.05, 0.42, 0.05, dark);
+        drawItemPart(item, 0, 0.44, 0, 0.52, 0.07, 0.50, c);
+        drawItemPart(item, 0, 0.68, -0.22, 0.50, 0.40, 0.07, c);
+        break;
+
+      case "WARDROBE":
+        drawItemPart(item, 0, 1.08, 0, 1.50, 2.15, 0.60, c);
+        // Doors
+        drawItemPart(item, -0.36, 1.10, 0.305, 0.70, 1.98, 0.03, light);
+        drawItemPart(item,  0.36, 1.10, 0.305, 0.70, 1.98, 0.03, light);
+        // Handles
+        drawItemPart(item, -0.07, 1.10, 0.33, 0.03, 0.28, 0.03, metal);
+        drawItemPart(item,  0.07, 1.10, 0.33, 0.03, 0.28, 0.03, metal);
+        break;
+
+      case "TV":
+        // Media console
+        drawItemPart(item, 0, 0.22, 0, 1.55, 0.36, 0.40, dark);
+        drawItemPart(item, -0.68, 0.04, 0, 0.06, 0.08, 0.34, metal);
+        drawItemPart(item,  0.68, 0.04, 0, 0.06, 0.08, 0.34, metal);
+        // Stand neck
+        drawItemPart(item, 0, 0.46, -0.06, 0.14, 0.16, 0.08, metal);
+        // TV bezel + glowing OLED screen
+        drawItemPart(item, 0, 0.84, -0.06, 1.32, 0.74, 0.05, [0.09,0.09,0.12]);
+        drawItemPart(item, 0, 0.84, -0.03, 1.24, 0.66, 0.015, [0.42,0.36,0.75], boxMesh, 0.52);
+        break;
+
+      case "BOOKSHELF":
+        // Side frames & back
+        drawItemPart(item, -0.54, 0.92, 0, 0.06, 1.85, 0.36, c);
+        drawItemPart(item,  0.54, 0.92, 0, 0.06, 1.85, 0.36, c);
+        drawItemPart(item, 0, 0.92, -0.16, 1.10, 1.85, 0.04, dark);
+        // 5 Shelves
+        for (let sh = 0; sh < 5; sh++) {
+          drawItemPart(item, 0, 0.06 + sh * 0.44, 0, 1.06, 0.05, 0.35, light);
+        }
+        // Styled book clusters
+        drawItemPart(item, -0.28, 0.64, 0.02, 0.32, 0.28, 0.22, [0.66, 0.55, 0.98]);
+        drawItemPart(item,  0.24, 1.08, 0.02, 0.36, 0.26, 0.22, [0.85, 0.86, 0.92]);
+        drawItemPart(item, -0.18, 1.52, 0.02, 0.28, 0.24, 0.22, [0.42, 0.68, 0.58]);
+        break;
+
+      case "LAMP":
+        drawItemPart(item, 0, 0.03, 0, 0.36, 0.05, 0.36, metal, cylMesh);
+        drawItemPart(item, 0, 0.76, 0, 0.05, 1.42, 0.05, metal, cylMesh);
+        drawItemPart(
+          item, 0, 1.48, 0, 0.44, 0.36, 0.44,
+          lampOn ? lampCol : shadeColor(c, 0.55),
+          coneMesh,
+          lampOn ? 0.88 : 0.0
+        );
+        break;
+
+      case "CARPET":
+        drawItemPart(item, 0, 0.012, 0, 2.30, 0.024, 1.60, dark);
+        drawItemPart(item, 0, 0.018, 0, 2.04, 0.020, 1.34, c);
+        break;
+
+      case "PLANTS":
+        // Pot
+        drawItemPart(item, 0, 0.20, 0, 0.36, 0.38, 0.36, [0.76, 0.48, 0.38], cylMesh);
+        // Trunk & Foliage tiers
+        drawItemPart(item, 0, 0.48, 0, 0.06, 0.36, 0.06, wood, cylMesh);
+        drawItemPart(item, 0, 0.72, 0, 0.48, 0.42, 0.48, c, coneMesh);
+        drawItemPart(item, 0.08, 0.94, 0.05, 0.36, 0.38, 0.36, light, coneMesh);
+        break;
+
+      case "WINDOW":
+        // Outer Frame (raised on wall)
+        drawItemPart(item, 0, 1.45, 0, 1.55, 1.35, 0.12, [0.18,0.19,0.25]);
+        // Luminous glass pane
+        drawItemPart(
+          item, 0, 1.45, 0.01, 1.39, 1.19, 0.04,
+          scene.lighting && scene.lighting.isDayMode ? [0.68, 0.85, 1.0] : [0.22, 0.25, 0.45],
+          boxMesh,
+          scene.lighting && scene.lighting.isDayMode ? 0.65 : 0.35,
+          0.72
+        );
+        // Mullions
+        drawItemPart(item, 0, 1.45, 0.03, 0.05, 1.24, 0.07, [0.16,0.17,0.22]);
+        drawItemPart(item, 0, 1.45, 0.03, 1.44, 0.05, 0.07, [0.16,0.17,0.22]);
+        break;
+
+      case "DOOR":
+        // Door casing frame
+        drawItemPart(item, 0, 1.05, 0, 0.98, 2.10, 0.14, dark);
+        // Door slab
+        drawItemPart(item, 0, 1.03, 0.01, 0.84, 2.02, 0.07, c);
+        // Handle
+        drawItemPart(item, 0.30, 0.98, 0.06, 0.11, 0.03, 0.05, metal);
+        drawItemPart(item, 0.30, 0.98, -0.04, 0.11, 0.03, 0.05, metal);
+        break;
+    }
+
+    // Soft contact shadow on floor
+    if (scene.lighting && scene.lighting.softShadows && item.type !== "CARPET") {
+      const b = getItemBounds(item.type);
+      const s = item.scale || 1.0;
+      const rad = (item.rotationY || 0) * Math.PI / 180;
+      drawPart(
+        boxMesh,
+        item.x, 0.004, item.z,
+        0, rad, 0,
+        b.w * s * 0.92, 0.004, b.d * s * 0.92,
+        [0.02, 0.02, 0.04], 0.0, 0.34, false, 1, 1, false
+      );
+    }
+
+    // Selection glow ring
+    if (item.id === selectedId) {
+      const b = getItemBounds(item.type);
+      const radius = Math.max(b.w, b.d) * (item.scale || 1.0) * 0.85 + 0.25;
+      drawPart(
+        ringMesh,
+        item.x, 0.015, item.z,
+        0, 0, 0,
+        radius, 1, radius,
+        [0.66, 0.55, 1.0], 0.85, 0.85, false, 1, 1, false
+      );
+    }
+  }
+
+  // ---- Main Render Loop ----
+  let startTime = performance.now();
+  function render(now) {
+    resize();
+    const t = (now - startTime) * 0.001;
+
+    const L = scene.lighting || {};
+    const isDay = !!L.isDayMode;
+
+    // Background sky color
+    if (isDay) {
+      gl.clearColor(0.11, 0.14, 0.22, 1.0);
+    } else {
+      gl.clearColor(0.035, 0.035, 0.055, 1.0);
+    }
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // Camera matrices
+    const aspect = canvas.width / Math.max(1, canvas.height);
+    projMat = M4.perspective(42 * Math.PI / 180, aspect, 0.1, 60.0);
+
+    const cosP = Math.cos(cam.pitch), sinP = Math.sin(cam.pitch);
+    const cosY = Math.cos(cam.yaw), sinY = Math.sin(cam.yaw);
+    camPos = [
+      cam.targetX + cam.distance * cosP * sinY,
+      cam.targetY + cam.distance * sinP,
+      cam.targetZ + cam.distance * cosP * cosY
+    ];
+    viewMat = M4.lookAt(camPos, [cam.targetX, cam.targetY, cam.targetZ], [0, 1, 0]);
+
+    // Find active Lamp position if any, else center ceiling lamp
+    let lampPos = [0, scene.heightMeters - 0.35, 0];
+    const lampItem = (scene.furniture || []).find(f => f.type === "LAMP");
+    if (lampItem) {
+      lampPos = [lampItem.x, 1.55 * (lampItem.scale || 1), lampItem.z];
+    }
+
+    gl.uniform3fv(loc.uCamPos, camPos);
+    gl.uniform3fv(loc.uAmbientColor, hexToRgb(L.ambientColorHex, isDay ? [0.95,0.96,1.0] : [0.85,0.82,1.0]));
+    gl.uniform1f(loc.uAmbientIntensity, isDay ? Math.max(0.65, L.ambientIntensity || 0.75) : (L.ambientIntensity || 0.55));
+    gl.uniform3fv(loc.uSunDir, isDay ? [0.55, 0.85, 0.45] : [-0.4, 0.75, -0.3]);
+    gl.uniform3fv(loc.uSunColor, isDay ? [0.95, 0.94, 0.90] : [0.22, 0.24, 0.36]);
+    gl.uniform3fv(loc.uLampPos, lampPos);
+    gl.uniform3fv(loc.uLampColor, hexToRgb(L.lampColorHex, [1.0, 0.88, 0.72]));
+    gl.uniform1f(loc.uLampIntensity, L.lampEnabled ? (L.lampIntensity || 0.85) * 1.45 : 0.0);
+    gl.uniform1f(loc.uTime, t);
+
+    // Room Dimensions
+    const W = Math.max(2.5, scene.widthMeters || 5.0);
+    const D = Math.max(2.5, scene.depthMeters || 4.5);
+    const H = Math.max(2.2, scene.heightMeters || 2.8);
+    const wallT = 0.14;
+    const wallRgb = hexToRgb(scene.wallColorHex, [0.16, 0.16, 0.22]);
+    const wallTrimRgb = shadeColor(wallRgb, 0.65);
+    const ceilRgb = hexToRgb(scene.ceilingColorHex, [0.11, 0.11, 0.15]);
+
+    // Floor Texture & Slab
+    updateFloorTexture(scene.floorMaterialId || "wood_oak", scene.floorColorHex || "#9B714D", options.showGrid);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, floorTexture);
+    gl.uniform1i(loc.uTex, 0);
+    drawPart(boxMesh, 0, -0.06, 0, 0, 0, 0, W + wallT*2, 0.12, D + wallT*2, [1,1,1], 0, 1.0, true, W, D, false);
+
+    // Smart Cutaway Walls: keep walls behind camera tall, walls between camera and room center low curb
+    const camDx = camPos[0] - 0, camDz = camPos[2] - 0;
+    const showNorthFull = camDz > -D * 0.35; // -Z wall
+    const showSouthFull = camDz < D * 0.35;  // +Z wall
+    const showWestFull  = camDx > -W * 0.35; // -X wall
+    const showEastFull  = camDx < W * 0.35;  // +X wall
+
+    function drawWall(cx, cz, sx, sz, full) {
+      const h = full ? H : 0.18;
+      drawPart(boxMesh, cx, h * 0.5, cz, 0, 0, 0, sx, h, sz, full ? wallRgb : wallTrimRgb, 0, 1.0, false, 1, 1, false);
+    }
+
+    drawWall(0, -D/2 - wallT/2, W + wallT*2, wallT, showNorthFull);
+    drawWall(0,  D/2 + wallT/2, W + wallT*2, wallT, showSouthFull);
+    drawWall(-W/2 - wallT/2, 0, wallT, D, showWestFull);
+    drawWall( W/2 + wallT/2, 0, wallT, D, showEastFull);
+
+    // Optional Ceiling (semi-translucent when looking from above, or solid interior ceiling)
+    if (scene.showCeiling) {
+      const alpha = camPos[1] > H ? 0.32 : 1.0;
+      drawPart(boxMesh, 0, H + 0.05, 0, 0, 0, 0, W + wallT*2, 0.10, D + wallT*2, ceilRgb, 0, alpha, false, 1, 1, false);
+    }
+
+    // Center Ceiling Lamp Fixture if lampEnabled
+    if (L.lampEnabled && !lampItem) {
+      drawPart(cylMesh, 0, H - 0.04, 0, 0, 0, 0, 0.32, 0.06, 0.32, hexToRgb(L.lampColorHex, [1,0.9,0.75]), 0.75, 1.0, false, 1, 1, false);
+    }
+
+    // Furniture (draw Carpets first, then solid objects, then transparent Window glass)
+    const items = scene.furniture || [];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type === "CARPET") renderFurnitureItem(items[i]);
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type !== "CARPET" && items[i].type !== "WINDOW") renderFurnitureItem(items[i]);
+    }
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].type === "WINDOW") renderFurnitureItem(items[i]);
+    }
+
+    requestAnimationFrame(render);
+  }
+
+  // ---- Raycasting & Touch Interaction ----
+  function screenToRay(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
+    const invVP = M4.invert(M4.multiply(projMat, viewMat));
+    if (!invVP) return null;
+
+    function unproject(z) {
+      const x = nx, y = ny, w = 1;
+      const rx = invVP[0]*x + invVP[4]*y + invVP[8]*z + invVP[12]*w;
+      const ry = invVP[1]*x + invVP[5]*y + invVP[9]*z + invVP[13]*w;
+      const rz = invVP[2]*x + invVP[6]*y + invVP[10]*z + invVP[14]*w;
+      const rw = invVP[3]*x + invVP[7]*y + invVP[11]*z + invVP[15]*w;
+      return [rx/rw, ry/rw, rz/rw];
+    }
+    const pNear = unproject(-1);
+    const pFar  = unproject(1);
+    const dx = pFar[0]-pNear[0], dy = pFar[1]-pNear[1], dz = pFar[2]-pNear[2];
+    const len = Math.hypot(dx, dy, dz) || 1;
+    return { origin: pNear, dir: [dx/len, dy/len, dz/len] };
+  }
+
+  function intersectFloor(ray) {
+    if (!ray || Math.abs(ray.dir[1]) < 0.0001) return null;
+    const t = -ray.origin[1] / ray.dir[1];
+    if (t < 0) return null;
+    return [ray.origin[0] + ray.dir[0]*t, ray.origin[2] + ray.dir[2]*t];
+  }
+
+  function pickFurniture(clientX, clientY) {
+    const ray = screenToRay(clientX, clientY);
+    if (!ray) return null;
+    const items = scene.furniture || [];
+    let bestId = null;
+    let bestT = Infinity;
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const b = getItemBounds(it.type);
+      const s = it.scale || 1.0;
+      const hw = b.w * s * 0.55;
+      const hh = Math.max(0.25, b.h * s);
+      const hd = b.d * s * 0.55;
+      const rad = -(it.rotationY || 0) * Math.PI / 180;
+      const cr = Math.cos(rad), sr = Math.sin(rad);
+
+      // Transform ray into item local space
+      const ox = ray.origin[0] - it.x, oy = ray.origin[1], oz = ray.origin[2] - it.z;
+      const lox = ox * cr - oz * sr, loz = ox * sr + oz * cr;
+      const ldx = ray.dir[0] * cr - ray.dir[2] * sr, ldz = ray.dir[0] * sr + ray.dir[2] * cr;
+
+      const minB = [-hw, 0, -hd], maxB = [hw, hh, hd];
+      const orig = [lox, oy, loz], dir = [ldx, ray.dir[1], ldz];
+      let tmin = -Infinity, tmax = Infinity;
+      let hit = true;
+      for (let k = 0; k < 3; k++) {
+        if (Math.abs(dir[k]) < 1e-6) {
+          if (orig[k] < minB[k] || orig[k] > maxB[k]) { hit = false; break; }
+        } else {
+          let t1 = (minB[k] - orig[k]) / dir[k];
+          let t2 = (maxB[k] - orig[k]) / dir[k];
+          if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+          tmin = Math.max(tmin, t1);
+          tmax = Math.min(tmax, t2);
+          if (tmin > tmax) { hit = false; break; }
+        }
+      }
+      if (hit && tmax > 0 && tmin < bestT) {
+        bestT = tmin;
+        bestId = it.id;
+      }
+    }
+    return bestId;
+  }
+
+  // Gesture state
+  let mode = "none"; // "orbit", "dragItem", "pinchPan"
+  let dragItemId = null;
+  let dragOffset = [0, 0];
+  let downTime = 0;
+  let downPos = [0, 0];
+  let lastPos = [0, 0];
+  let lastPinchDist = 0;
+  let lastMid = [0, 0];
+
+  function clampItemToRoom(item, nx, nz) {
+    const W = (scene.widthMeters || 5.0) * 0.5 - 0.15;
+    const D = (scene.depthMeters || 4.5) * 0.5 - 0.15;
+    if (options.snapToGrid) {
+      nx = Math.round(nx * 4) / 4;
+      nz = Math.round(nz * 4) / 4;
+    }
+    item.x = Math.max(-W, Math.min(W, nx));
+    item.z = Math.max(-D, Math.min(D, nz));
+  }
+
+  function handlePointerDown(x, y) {
+    downTime = performance.now();
+    downPos = [x, y];
+    lastPos = [x, y];
+
+    const hitId = pickFurniture(x, y);
+    if (hitId && hitId === selectedId) {
+      // Drag currently selected furniture directly on floor!
+      const item = (scene.furniture || []).find(f => f.id === hitId);
+      const floorHit = intersectFloor(screenToRay(x, y));
+      if (item && floorHit) {
+        mode = "dragItem";
+        dragItemId = hitId;
+        dragOffset = [item.x - floorHit[0], item.z - floorHit[1]];
+        return;
+      }
+    }
+    mode = "orbit";
+  }
+
+  function handlePointerMove(x, y) {
+    if (mode === "dragItem" && dragItemId) {
+      const item = (scene.furniture || []).find(f => f.id === dragItemId);
+      const floorHit = intersectFloor(screenToRay(x, y));
+      if (item && floorHit) {
+        clampItemToRoom(item, floorHit[0] + dragOffset[0], floorHit[1] + dragOffset[1]);
+      }
+    } else if (mode === "orbit") {
+      const dx = x - lastPos[0];
+      const dy = y - lastPos[1];
+      cam.yaw -= dx * 0.0085;
+      cam.pitch = Math.max(0.14, Math.min(1.48, cam.pitch + dy * 0.0075));
+    }
+    lastPos = [x, y];
+  }
+
+  function handlePointerUp(x, y) {
+    const dt = performance.now() - downTime;
+    const dist = Math.hypot(x - downPos[0], y - downPos[1]);
+
+    if (mode === "dragItem" && dragItemId) {
+      const item = (scene.furniture || []).find(f => f.id === dragItemId);
+      if (item && window.RoomixBridge && window.RoomixBridge.onFurnitureMoved) {
+        window.RoomixBridge.onFurnitureMoved(item.id, item.x, item.z);
+      }
+    } else if (dt < 240 && dist < 12) {
+      const hitId = pickFurniture(x, y) || "";
+      selectedId = hitId;
+      if (window.RoomixBridge && window.RoomixBridge.onFurnitureSelected) {
+        window.RoomixBridge.onFurnitureSelected(hitId);
+      }
+    }
+    mode = "none";
+    dragItemId = null;
+  }
+
+  canvas.addEventListener("touchstart", function(e) {
+    e.preventDefault();
+    if (e.touches.length === 1) {
+      handlePointerDown(e.touches[0].clientX, e.touches[0].clientY);
+    } else if (e.touches.length === 2) {
+      mode = "pinchPan";
+      dragItemId = null;
+      const t0 = e.touches[0], t1 = e.touches[1];
+      lastPinchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      lastMid = [(t0.clientX + t1.clientX) * 0.5, (t0.clientY + t1.clientY) * 0.5];
+    }
+  }, { passive: false });
+
+  canvas.addEventListener("touchmove", function(e) {
+    e.preventDefault();
+    if (e.touches.length === 1 && (mode === "orbit" || mode === "dragItem")) {
+      handlePointerMove(e.touches[0].clientX, e.touches[0].clientY);
+    } else if (e.touches.length === 2) {
+      const t0 = e.touches[0], t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const mid = [(t0.clientX + t1.clientX) * 0.5, (t0.clientY + t1.clientY) * 0.5];
+
+      if (lastPinchDist > 1) {
+        const scale = lastPinchDist / Math.max(1, dist);
+        cam.distance = Math.max(2.8, Math.min(16.0, cam.distance * scale));
+      }
+      // 2-finger pan
+      const dx = mid[0] - lastMid[0], dy = mid[1] - lastMid[1];
+      const rightX = Math.cos(cam.yaw), rightZ = -Math.sin(cam.yaw);
+      const fwdX = -Math.sin(cam.yaw), fwdZ = -Math.cos(cam.yaw);
+      const panSpeed = cam.distance * 0.0016;
+      cam.targetX = Math.max(-4, Math.min(4, cam.targetX - rightX * dx * panSpeed - fwdX * dy * panSpeed));
+      cam.targetZ = Math.max(-4, Math.min(4, cam.targetZ - rightZ * dx * panSpeed - fwdZ * dy * panSpeed));
+
+      lastPinchDist = dist;
+      lastMid = mid;
+    }
+  }, { passive: false });
+
+  canvas.addEventListener("touchend", function(e) {
+    e.preventDefault();
+    if (e.touches.length === 0 && e.changedTouches.length > 0 && (mode === "orbit" || mode === "dragItem")) {
+      handlePointerUp(e.changedTouches[0].clientX, e.changedTouches[0].clientY);
+    } else if (e.touches.length < 2 && mode === "pinchPan") {
+      mode = "none";
+    }
+  }, { passive: false });
+
+  // Mouse fallback for desktop/emulator pointer testing
+  let mouseDown = false;
+  canvas.addEventListener("mousedown", function(e) {
+    mouseDown = true;
+    handlePointerDown(e.clientX, e.clientY);
+  });
+  window.addEventListener("mousemove", function(e) {
+    if (mouseDown) handlePointerMove(e.clientX, e.clientY);
+  });
+  window.addEventListener("mouseup", function(e) {
+    if (mouseDown) {
+      mouseDown = false;
+      handlePointerUp(e.clientX, e.clientY);
+    }
+  });
+  canvas.addEventListener("wheel", function(e) {
+    e.preventDefault();
+    cam.distance = Math.max(2.8, Math.min(16.0, cam.distance + e.deltaY * 0.005));
+  }, { passive: false });
+
+  // ---- Android Bridge API ----
+  window.RoomixApp = {
+    updateScene: function(jsonStr) {
+      try {
+        scene = JSON.parse(jsonStr);
+      } catch (err) {
+        if (window.RoomixBridge && window.RoomixBridge.onEngineError) {
+          window.RoomixBridge.onEngineError("Failed to parse scene: " + err.message);
+        }
+      }
+    },
+    setSelectedId: function(id) {
+      selectedId = id || "";
+    },
+    setCameraPreset: function(yawDeg, pitchDeg, zoom) {
+      cam.yaw = yawDeg * Math.PI / 180;
+      cam.pitch = Math.max(0.14, Math.min(1.48, pitchDeg * Math.PI / 180));
+      cam.distance = Math.max(2.8, Math.min(16.0, 7.8 / (zoom || 1.0)));
+      cam.targetX = 0;
+      cam.targetY = 0.75;
+      cam.targetZ = 0;
+    },
+    resetCamera: function() {
+      this.setCameraPreset(42, 34, 1.0);
+    },
+    zoomBy: function(factor) {
+      cam.distance = Math.max(2.8, Math.min(16.0, cam.distance * factor));
+    },
+    setOptions: function(showGrid, snapToGrid, pixelRatioCap) {
+      options.showGrid = !!showGrid;
+      options.snapToGrid = !!snapToGrid;
+      options.pixelRatioCap = pixelRatioCap || 1.5;
+      lastTexKey = ""; // force refresh grid overlay
+    },
+    captureScreenshot: function() {
+      try {
+        const prevSelected = selectedId;
+        selectedId = "";
+        // Render one clean frame without selection ring before snapshot
+        render(performance.now());
+        const dataUrl = canvas.toDataURL("image/png");
+        selectedId = prevSelected;
+        if (window.RoomixBridge && window.RoomixBridge.onScreenshotCaptured) {
+          window.RoomixBridge.onScreenshotCaptured(dataUrl);
+        }
+      } catch (err) {
+        if (window.RoomixBridge && window.RoomixBridge.onEngineError) {
+          window.RoomixBridge.onEngineError("Screenshot failed: " + err.message);
+        }
+      }
+    }
+  };
+
+  requestAnimationFrame(render);
+  if (window.RoomixBridge && window.RoomixBridge.onEngineReady) {
+    window.RoomixBridge.onEngineReady();
+  }
+})();
+</script>
+</body>
+</html>
